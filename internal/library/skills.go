@@ -722,6 +722,32 @@ func within(p, dir string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
+// skillsSharers is t's skills folder and ~/.agents/skills, links followed,
+// with the other agents whose folder is t's (sharers) and the agents whose
+// folder ~/.agents/skills is (holders). Every agent's sync looks at every
+// agent's folder, so the folders on the way are looked at once here for the
+// lot (linkmemo.go): looked at for each pair of agents, they were ~40% of
+// internal/library's link lookups (#6903). Called holding mu.
+func skillsSharers(t *Target, all []*Target) (folder, shared string, sharers []string, holders []*Target) {
+	defer scanParts()()
+	folder = realDir(t.Skills)
+	shared = realDir(sharedSkillsDir())
+	sharers = []string{}
+	for _, o := range all {
+		if o.Skills == "" {
+			continue
+		}
+		r := realDir(o.Skills)
+		if o != t && r == folder {
+			sharers = append(sharers, o.Agent.ID)
+		}
+		if r == shared {
+			holders = append(holders, o)
+		}
+	}
+	return folder, shared, sharers, holders
+}
+
 func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 	if res.unreached(t) {
 		return
@@ -738,23 +764,8 @@ func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 	// once here, not again for each skill: 15 agents with 40 skills each
 	// followed up to 9,000 folders a sync, seconds of it on Windows (zysicyj
 	// on X).
-	folder := realDir(t.Skills)
-	shared := realDir(sharedSkillsDir())
+	folder, shared, sharers, holders := skillsSharers(t, all)
 	isShared := folder == shared
-	sharers := []string{}
-	var holders []*Target // the agents whose folder ~/.agents/skills is
-	for _, o := range all {
-		if o.Skills == "" {
-			continue
-		}
-		r := realDir(o.Skills)
-		if o != t && r == folder {
-			sharers = append(sharers, o.Agent.ID)
-		}
-		if r == shared {
-			holders = append(holders, o)
-		}
-	}
 	cp := l.copies(t, sharers)
 	// an agent that reads ~/.agents/skills as well as its own folder finds
 	// a skill magpie put there for another (Kimi Code) already: a link in
@@ -2361,6 +2372,24 @@ func RemoveSkills(names []string) (*Result, error) {
 // (~/.agents/skills, or anywhere else) is only unlinked, as with keep,
 // and one brought in from the agents still goes back to them.
 func RemoveSkillsHow(names []string, keep bool) (*Result, error) {
+	return removeSkills(names, keep, true)
+}
+
+// DeleteSkill takes a skill out of the library and every agent, as
+// RemoveSkillsHow does, but one brought in from the agents doesn't go
+// back to them (Eternalfate__ on X: Remove only ever put an imported
+// skill back, so nothing removed it from this computer). What the import
+// brought in goes with it: the folder moved into the library, or, for
+// one the library only linked to in ~/.agents/skills, that entry (its
+// folder, or only its link when it links on to a folder elsewhere). keep
+// moves a folder to the backups rather than deleting it. A folder
+// elsewhere the library linked to stays, and so does an agent's own
+// skill by that name: neither was brought in.
+func DeleteSkill(name string, keep bool) (*Result, error) {
+	return removeSkills([]string{name}, keep, false)
+}
+
+func removeSkills(names []string, keep, back bool) (*Result, error) {
 	if len(names) == 0 {
 		return nil, fmt.Errorf("no skills to remove")
 	}
@@ -2372,7 +2401,7 @@ func RemoveSkillsHow(names []string, keep bool) (*Result, error) {
 			stamp = ""
 		}
 		for _, name := range names {
-			if err := removeSkill(l, name, stamp); err != nil {
+			if err := removeSkillHow(l, name, stamp, back); err != nil {
 				failed = append(failed, Problem{What: "skill:" + name, Error: err.Error()})
 			}
 		}
@@ -2389,22 +2418,44 @@ func RemoveSkillsHow(names []string, keep bool) (*Result, error) {
 
 // removeSkill takes a skill out of l, its folder moved aside to the backup
 // stamped so (with no stamp, deleted), or its link to a folder of the
-// user's taken away. The entry goes only once its folder has.
+// user's taken away. The entry goes only once its folder has. One brought
+// in from the agents goes back to them.
 func removeSkill(l *Library, name, stamp string) error {
+	return removeSkillHow(l, name, stamp, true)
+}
+
+// removeSkillHow is removeSkill; with giveBack false one brought in from
+// the agents is taken out as any other, with what the import brought in
+// (DeleteSkill).
+func removeSkillHow(l *Library, name, stamp string, giveBack bool) error {
 	i := slices.IndexFunc(l.Skills, func(s *Skill) bool { return s.Name == name })
 	if i < 0 {
 		return fmt.Errorf("no skill called %s", name)
 	}
+	s := l.Skills[i]
 	// brought in from the agents: it goes back to them as it was
 	back := false
-	if canPutBack(l.Skills[i]) {
+	if giveBack && canPutBack(s) {
 		var err error
-		if back, err = putBack(l.Skills[i]); err != nil {
+		if back, err = putBack(s); err != nil {
 			return err
 		}
 	}
+	// brought in from ~/.agents/skills by a link, and deleted: that entry
+	// is what was brought in, and agents reading the folder would keep it
+	shared := ""
+	if !giveBack && s.Home != nil {
+		shared = sharedEntry(name)
+	}
 	p := skillDir(name)
 	fi, err := os.Lstat(p)
+	// the skills CLI's lock entry for what goes (skill_lock.go): the
+	// entry in ~/.agents/skills, or the library's own folder when it is
+	// the one the CLI wrote there (handed over)
+	cliGone := ""
+	if shared != "" {
+		cliGone = filepath.Base(shared)
+	}
 	switch {
 	case back:
 	case errors.Is(err, fs.ErrNotExist):
@@ -2413,21 +2464,26 @@ func removeSkill(l *Library, name, stamp string) error {
 		if err := os.Remove(p); err != nil { // a folder of the user's: only the link goes
 			return err
 		}
-	case stamp == "":
-		// deleted, as asked: p is the library's own folder, not a link
-		// (that case is above), and RemoveAll takes a link inside it away
-		// without following it
-		if err := os.RemoveAll(p); err != nil {
-			return err
-		}
 	default:
-		aside := filepath.Join(BackupDir(), stamp, "skills", name)
-		if err := os.MkdirAll(filepath.Dir(aside), 0o700); err != nil {
+		if cliGone == "" && (s.Source == nil || within(realDir(s.Source.Dir), realDir(sharedSkillsDir()))) && (&tracer{}).lockRepo(name, p) != "" {
+			cliGone = name
+		}
+		if err := dropSkillFolder(p, name, stamp); err != nil {
 			return err
 		}
-		if err := move(p, aside); err != nil {
+	}
+	if shared != "" {
+		if linked(shared) {
+			// it links on to a folder elsewhere: that folder stays
+			if err := os.Remove(shared); err != nil {
+				return err
+			}
+		} else if err := dropSkillFolder(shared, name, stamp); err != nil {
 			return err
 		}
+	}
+	if cliGone != "" {
+		forgetSkillLock(cliGone)
 	}
 	l.Skills = slices.Delete(l.Skills, i, i+1)
 	forgetCheck(name)
@@ -2438,6 +2494,20 @@ func removeSkill(l *Library, name, stamp string) error {
 	// called so later is not in it
 	l.pruneSkillGroups()
 	return nil
+}
+
+// dropSkillFolder deletes a skill's folder p (no stamp) or moves it to
+// the backup stamped so. p is a folder, not a link: RemoveAll takes a
+// link inside it away without following it.
+func dropSkillFolder(p, name, stamp string) error {
+	if stamp == "" {
+		return os.RemoveAll(p)
+	}
+	aside := filepath.Join(BackupDir(), stamp, "skills", name)
+	if err := os.MkdirAll(filepath.Dir(aside), 0o700); err != nil {
+		return err
+	}
+	return move(p, aside)
 }
 
 // UseLibrarySkill settles an agent's own skill that stands in the way of
@@ -2466,6 +2536,11 @@ func UseLibrarySkills(names []string, agentID string) (*Result, error) {
 func takeLibrary(l *Library, ss []*Skill, t *Target) error {
 	if len(t.Desktop) > 0 {
 		return fmt.Errorf("Claude Desktop keeps its own %s: it can't be put aside for the library's, only kept", ss[0].Name)
+	}
+	if t.OMB != "" {
+		// listed in OpenMausBot's index as brought in from another app,
+		// which its own Skills settings take out
+		return fmt.Errorf("OpenMausBot keeps its own %s: it can't be put aside for the library's, only kept", ss[0].Name)
 	}
 	// its own by a name is the user's in ~/.agents/skills, which it reads
 	// besides its own folder: that one is set aside (every other reader of
@@ -2560,7 +2635,7 @@ func SettleOwnSkills(own map[string][]string, useLibrary bool) (*Result, error) 
 				keepOwn(ss, t)
 				continue
 			}
-			if len(t.Desktop) > 0 {
+			if t.indexed() {
 				continue
 			}
 			if err := takeLibrary(l, ss, t); err != nil {
@@ -2650,7 +2725,7 @@ func foundSkills(l *Library) []FoundSkill {
 	for _, t := range Targets() {
 		// Claude Desktop's are its own, built in or made there, kept in its
 		// manifest: one brought in would leave it a link it can't read from
-		if t.Skills != "" && t.Desktop == nil {
+		if t.Skills != "" && !t.indexed() {
 			places = append(places, place{dir: t.Skills, agent: t.Agent.ID})
 		}
 	}
@@ -2911,6 +2986,11 @@ func canPutBack(s *Skill) bool {
 	if s == nil || s.Home == nil || len(s.Home.Entries) == 0 && s.Home.Dir == "" {
 		return false
 	}
+	// linked in from a folder that is gone (#7226): the agents would be
+	// given links back to nothing
+	if sourceGone(s.Name) {
+		return false
+	}
 	return linked(skillDir(s.Name)) || s.Home.Dir != ""
 }
 
@@ -3052,6 +3132,20 @@ func removeFound(found []FoundSkill, name string, keep bool) error {
 	if f.Library != "" {
 		es = append(es, entry{"library", f.Library})
 	}
+	// the skills CLI's lock entry for it goes too (skill_lock.go): its
+	// entry in ~/.agents/skills goes, or the folder the CLI wrote (copied
+	// into each agent)
+	cliGone := ""
+	if f.Shared != "" {
+		cliGone = filepath.Base(f.Shared)
+	} else if (&tracer{}).lockRepo(name, f.real) != "" {
+		cliGone = name
+	}
+	defer func() {
+		if cliGone != "" {
+			forgetSkillLock(cliGone)
+		}
+	}()
 	// links first, so none is left pointing at a folder already set
 	// aside; an agent reading the very same folder as another has its
 	// entry gone already

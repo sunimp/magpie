@@ -621,10 +621,13 @@ func Run(version string, showMain bool, link string) error {
 		})
 	}
 	updates.onWait = func() { application.InvokeSync(relabel) }
-	// Settings' AutoRestart, and the other restarts nobody clicked:
-	// back in the tray alone (restartBySelf)
+	// Settings' AutoRestart, and the other restarts nobody clicked: back
+	// as the window is now, behind the app in front (restartBySelf), and
+	// not while it is full screen (heldAt)
+	fullscreen := h.mainFullscreen
+	inFullscreen.Store(&fullscreen)
 	updates.autoRestart = func() bool {
-		if restartBySelf() {
+		if restartBySelf(h.mainAsLeft()) {
 			leave(h.app.Quit)
 			return true
 		}
@@ -647,10 +650,6 @@ func Run(version string, showMain bool, link string) error {
 		// one has handed the gateway to the new version (#4938)
 		library.KeepLinked(backendCtx, 30*time.Second)
 	}()
-	// conversations read into memory, when switched on (Memory tab)
-	go keepDistilling(backendCtx)
-	// memories read for search by meaning, when switched on
-	go keepEmbedding(backendCtx)
 
 	// before the item is made, which starts as hidden as AppKit kept it
 	hiddenAtStart := bringTrayBack()

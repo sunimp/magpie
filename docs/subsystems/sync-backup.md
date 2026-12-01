@@ -30,7 +30,13 @@ clone a working tree or synchronize arbitrary files.
   `PreviewWith`), runs the one previewed (`SyncPreviewed`) and undoes the
   last sync that brought parts in (`UndoSync`).
 - [`usage.go`](../../internal/davsync/usage.go) shares separately sealed usage
-  and quota files through a remote's `files` interface.
+  and quota files through a remote's `files` interface. Each computer keeps
+  its last `usage.SharedDays` (90) days on the server and removes the day
+  past them. The others keep a day they brought in after its owner removed
+  it, so Usage's All never loses another computer's oldest days (maoye_eth
+  on X). Only a day inside the window, two days of room left for the
+  owner's time zone, goes here when the server no longer lists it
+  (`TestOtherComputersDaysPastTheWindowStay`).
 - [`restore.go`](../../internal/davsync/restore.go) replaces local parts from
   the remote bundle, first keeping the local setup for Undo.
 - [`backup.go`](../../internal/gui/backup.go), the Settings form in
@@ -49,7 +55,9 @@ network (`LAN`) and the addresses let in to it (`AllowIPs`), the private
 hosts magpie may download from (`FetchPrivate`), the Dock, gateway
 mode, keeping awake, lightweight windows, WSL lookups, account discovery, when
 allowances are read, recording gateway conversations, the Mac terminal a
-session resumes in (`SessionTerminal`) and what the menu bar shows. Launch at
+session resumes in (`SessionTerminal`), what the menu bar shows and a
+container's update webhook (`UpdateHook` and its token, which `Collect`
+leaves out of every bundle, its keys or not). Launch at
 login is the system's own setting (`internal/autostart`) and the listen
 address is `MAGPIE_ADDR`, so neither is in a bundle.
 
@@ -190,6 +198,19 @@ on both sides keeps the newer version while retaining the replaced copy.
 A conditional write refused because another computer committed in between
 is retried through this same merge.
 
+An unchanged file costs a request, not a download: the read is sent with
+the version last seen (`If-None-Match`, or `If-Modified-Since`). A WebDAV
+server that answers that read 403 or 5xx is asked once more without the
+condition: 123pan answers 500 (#4993), and 坚果云 (Nutstore) 403 once the
+file is over about 10 MB, which every sync after the first reported as
+the account not being allowed to change files (#4927). The version saved
+is then marked (`NoCondRead`). From then on, whether the file changed is
+asked of a HEAD, or of PROPFIND's `getetag` when the HEAD says no ETag
+(`dav.same`, compared weakly), and the file is read only when it did
+(`TestSyncNutstoreRefusesConditionalRead`, `TestSync123panConditionalRead`).
+A 403 to the read without the condition is the account's
+(`TestDAVReadRefusedWithoutCondition`).
+
 A computer can follow the server instead (`Config.FollowServer`, set only
 by `SetFollowServer`: Settings → Sync → This computer → Follows the
 server, `/api/davsync/follow-server`, or `magpie <webdav|s3|github>
@@ -283,7 +304,12 @@ it does, and take it back.
   `parts` is empty and Settings shows “Nothing to sync”. `Plan.Token` hashes
   what the sync would do. `SyncPreviewed(token)` runs only while a new plan
   has the same token. Otherwise it returns `ErrPlanChanged` and the GUI
-  shows the new plan. A preview from the form (`PreviewWith`) is of the
+  shows the new plan. A preview reads the server's file as a sync does:
+  only if it changed since the last sync, with the cached copy standing in
+  when it didn't. `SyncPreviewed`'s check keeps the file it read
+  (`state.justRead`, never saved), and its sync asks for that version
+  conditionally rather than reading it again, so a changed file is read
+  twice, not three times (`TestPreviewReadsAsASync`). A preview from the form (`PreviewWith`) is of the
   unsaved setup, and its Save and sync is
   the form's ordinary save, without a token. Reached by Settings → Sync →
   Preview a sync, the form's Preview, `/api/davsync/preview`,
